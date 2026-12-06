@@ -298,7 +298,7 @@ func (c *Client) billRecordsFromMetadata(ctx context.Context, metadata billingMe
 		records, err = parseBillRecords(body)
 	}
 	var ambiguous *AmbiguousBillDatesError
-	if err != nil && !(strict && errors.As(err, &ambiguous)) {
+	if err != nil && (!strict || !errors.As(err, &ambiguous)) {
 		if strict && errors.Is(err, ErrSelectionRequired) {
 			return nil, ErrSelectionRequired
 		}
