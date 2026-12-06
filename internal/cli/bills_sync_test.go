@@ -662,3 +662,37 @@ func TestBillSyncManifestCanBeMarshaled(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestBillSyncProceedsOnlyWhenAmbiguousDatesPrecedeSelection(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		args          []string
+		ambiguous     string
+		wantCode      int
+		wantDownloads int
+	}{
+		{name: "since excludes ambiguous date", args: []string{"--since", "2026-08-01"}, ambiguous: "2025-10-29", wantCode: 0, wantDownloads: 1},
+		{name: "ambiguous date inside since window", args: []string{"--since", "2026-08-01"}, ambiguous: "2026-08-15", wantCode: 1},
+		{name: "latest-only after ambiguous date", ambiguous: "2025-10-29", wantCode: 0, wantDownloads: 1},
+		{name: "ambiguous date is newest", ambiguous: "2026-09-15", wantCode: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service := &syncBillsFixture{
+				items:   []coned.Bill{{ID: publicBillID("2026-09-01"), Date: "2026-09-01"}},
+				listErr: &coned.AmbiguousBillDatesError{Dates: []string{tc.ambiguous}},
+			}
+			args := append([]string{"--json-envelope", "bills", "sync", "--directory", t.TempDir()}, tc.args...)
+			code, stdout, stderr := executeEnvelopeForTest(t, syncTestDependencies(t, service), "", args...)
+			got := decodeEnvelopeForTest(t, stdout)
+			if code != tc.wantCode || len(service.downloads) != tc.wantDownloads || stderr != "" {
+				t.Fatalf("code=%d downloads=%#v envelope=%#v stderr=%q", code, service.downloads, got, stderr)
+			}
+			if tc.wantCode != 0 && got["error"].(map[string]any)["code"] != "selection_required" {
+				t.Fatalf("envelope = %#v, want selection_required", got)
+			}
+			if strings.Contains(stdout, tc.ambiguous) {
+				t.Fatalf("ambiguous date leaked into output: %q", stdout)
+			}
+		})
+	}
+}

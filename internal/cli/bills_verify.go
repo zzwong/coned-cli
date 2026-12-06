@@ -144,6 +144,7 @@ func runBillVerify(cmd *cobra.Command, options *Options, deps Dependencies, sinc
 	ctx, cancel := context.WithTimeout(cmd.Context(), options.Timeout)
 	defer cancel()
 	bills, err := service.ListBillsForSync(ctx, session)
+	ambiguousDates, err := splitAmbiguousBillDates(err)
 	if err != nil {
 		return safeSyncDownloadError(err)
 	}
@@ -151,7 +152,11 @@ func runBillVerify(cmd *cobra.Command, options *Options, deps Dependencies, sinc
 	if err != nil {
 		return err
 	}
-	report, failure := verifyBillRows(ctx, filesystem, service, session, selectBillSyncRows(bills, since, sinceSet), since, sinceSet)
+	selected := selectBillSyncRows(bills, since, sinceSet)
+	if !ambiguousDatesOutsideSelection(ambiguousDates, selected, since, sinceSet) {
+		return safeSyncDownloadError(coned.ErrSelectionRequired)
+	}
+	report, failure := verifyBillRows(ctx, filesystem, service, session, selected, since, sinceSet)
 	if err := writeBillVerifyTable(cmd.OutOrStdout(), report); err != nil {
 		return billSyncOutputFailedError()
 	}

@@ -142,6 +142,7 @@ func runBillSync(cmd *cobra.Command, options *Options, deps Dependencies, since 
 	ctx, cancel := context.WithTimeout(cmd.Context(), options.Timeout)
 	defer cancel()
 	bills, err := syncService.ListBillsForSync(ctx, session)
+	ambiguousDates, err := splitAmbiguousBillDates(err)
 	if err != nil {
 		return safeBillError(err)
 	}
@@ -150,6 +151,9 @@ func runBillSync(cmd *cobra.Command, options *Options, deps Dependencies, since 
 		return err
 	}
 	bills = selectBillSyncRows(bills, since, sinceSet)
+	if !ambiguousDatesOutsideSelection(ambiguousDates, bills, since, sinceSet) {
+		return safeBillError(coned.ErrSelectionRequired)
+	}
 	manifest := billSyncManifest{Since: nil, Directory: filesystem.canonical, Results: make([]billSyncResult, 0, len(bills))}
 	if sinceSet {
 		cutoff := since
@@ -216,6 +220,34 @@ func runBillSync(cmd *cobra.Command, options *Options, deps Dependencies, since 
 	}
 	setEnvelopeData(deps, manifest)
 	return writeBillSyncTable(cmd.OutOrStdout(), manifest)
+}
+
+// splitAmbiguousBillDates separates the dates a strict listing set aside from
+// any other listing failure.
+func splitAmbiguousBillDates(err error) ([]string, error) {
+	var ambiguous *coned.AmbiguousBillDatesError
+	if errors.As(err, &ambiguous) {
+		return ambiguous.Dates, nil
+	}
+	return nil, err
+}
+
+// ambiguousDatesOutsideSelection reports whether every ambiguous date falls
+// before the bills selected for this run. Without --since only the newest bill
+// is selected, so an ambiguous date on or after it could be the real newest.
+func ambiguousDatesOutsideSelection(dates []string, selected []coned.Bill, since string, sinceSet bool) bool {
+	for _, date := range dates {
+		if sinceSet {
+			if date > since {
+				return false
+			}
+			continue
+		}
+		if len(selected) == 0 || date >= selected[len(selected)-1].Date {
+			return false
+		}
+	}
+	return true
 }
 
 func validateBillSyncRows(bills []coned.Bill) ([]coned.Bill, error) {
