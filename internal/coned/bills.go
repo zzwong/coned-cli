@@ -42,6 +42,27 @@ type billRecord struct {
 
 type billingMetadata map[string]string
 
+// AmbiguousBillDatesError reports bill dates whose history holds more than one
+// distinct provider document. A date-derived public ID cannot name one of them,
+// so strict sync leaves those dates out while the other dates stay usable.
+type AmbiguousBillDatesError struct {
+	Dates []string
+}
+
+func (e *AmbiguousBillDatesError) Error() string { return ErrSelectionRequired.Error() }
+
+// Is keeps callers that only know ErrSelectionRequired failing closed.
+func (e *AmbiguousBillDatesError) Is(target error) bool { return target == ErrSelectionRequired }
+
+func (e *AmbiguousBillDatesError) includes(date string) bool {
+	for _, ambiguous := range e.Dates {
+		if ambiguous == date {
+			return true
+		}
+	}
+	return false
+}
+
 // ListBills obtains account metadata from the authenticated history page, then
 // uses it only to call the residential asynchronous history endpoint.
 func (c *Client) ListBills(ctx context.Context, session auth.Session) ([]Bill, error) {
@@ -68,20 +89,25 @@ func (c *Client) ListBills(ctx context.Context, session auth.Session) ([]Bill, e
 // ListBillsForSync is the strict listing boundary used by repeatable local
 // synchronization. Unlike ListBills, it refuses to collapse distinct source
 // documents that share the same date-derived public ID or conflicting billing
-// scope metadata.
+// scope metadata. Dates holding several distinct documents are left out and
+// reported in an *AmbiguousBillDatesError returned with the remaining bills.
 func (c *Client) ListBillsForSync(ctx context.Context, session auth.Session) ([]Bill, error) {
 	c.operationMu.Lock()
 	defer c.operationMu.Unlock()
 
 	c.syncScope = nil
 	metadata, records, err := c.billRecordsForSync(ctx, session)
-	if err != nil {
+	var ambiguous *AmbiguousBillDatesError
+	if err != nil && !errors.As(err, &ambiguous) {
 		return nil, err
 	}
 	c.syncScope = cloneBillingMetadata(metadata)
 	bills := make([]Bill, 0, len(records))
 	for _, record := range records {
 		bills = append(bills, record.Bill)
+	}
+	if ambiguous != nil {
+		return bills, ambiguous
 	}
 	return bills, nil
 }
@@ -121,6 +147,13 @@ func (c *Client) downloadBill(ctx context.Context, session auth.Session, id stri
 			return billDownloadError(id, ErrSelectionRequired)
 		}
 		records, err = c.billRecordsFromMetadata(ctx, metadata, true)
+		var ambiguous *AmbiguousBillDatesError
+		if errors.As(err, &ambiguous) {
+			if date, _ := BillIDDate(id); ambiguous.includes(date) {
+				return billDownloadError(id, ErrSelectionRequired)
+			}
+			err = nil
+		}
 	} else {
 		metadata, records, err = c.billRecordsWithMode(ctx, session, false)
 	}
@@ -220,6 +253,10 @@ func (c *Client) billRecordsWithMode(ctx context.Context, session auth.Session, 
 		return nil, nil, err
 	}
 	records, err := c.billRecordsFromMetadata(ctx, metadata, strict)
+	var ambiguous *AmbiguousBillDatesError
+	if errors.As(err, &ambiguous) {
+		return metadata, records, ambiguous
+	}
 	if err != nil {
 		return nil, nil, err
 	}
@@ -260,13 +297,17 @@ func (c *Client) billRecordsFromMetadata(ctx context.Context, metadata billingMe
 	} else {
 		records, err = parseBillRecords(body)
 	}
-	if err != nil {
+	var ambiguous *AmbiguousBillDatesError
+	if err != nil && !(strict && errors.As(err, &ambiguous)) {
 		if strict && errors.Is(err, ErrSelectionRequired) {
 			return nil, ErrSelectionRequired
 		}
 		return nil, ErrProtocolChanged
 	}
 	sort.SliceStable(records, func(i, j int) bool { return records[i].Date > records[j].Date })
+	if ambiguous != nil {
+		return records, ambiguous
+	}
 	return records, nil
 }
 
@@ -508,13 +549,18 @@ func parseBillRecordsForSync(data []byte) ([]billRecord, error) {
 	}
 	byID := make(map[string]billRecord, len(records))
 	ordered := make([]billRecord, 0, len(records))
+	ambiguous := map[string]string{}
 	for _, record := range records {
 		date, ok := BillIDDate(record.ID)
 		if !ok || date != record.Date || record.documentID == "" {
 			return nil, ErrProtocolChanged
 		}
 		if previous, ok := byID[record.ID]; ok {
-			if previous.documentID != record.documentID || previous.Cycle != record.Cycle || previous.DocumentType != record.DocumentType {
+			if previous.documentID != record.documentID {
+				ambiguous[record.ID] = record.Date
+				continue
+			}
+			if previous.Cycle != record.Cycle || previous.DocumentType != record.DocumentType {
 				return nil, ErrSelectionRequired
 			}
 			continue
@@ -522,7 +568,23 @@ func parseBillRecordsForSync(data []byte) ([]billRecord, error) {
 		byID[record.ID] = record
 		ordered = append(ordered, record)
 	}
-	return ordered, nil
+	if len(ambiguous) == 0 {
+		return ordered, nil
+	}
+	// One ambiguous date must not block every other bill, so set it aside and
+	// let the caller decide whether it falls inside the requested range.
+	unambiguous := make([]billRecord, 0, len(ordered))
+	for _, record := range ordered {
+		if _, skip := ambiguous[record.ID]; !skip {
+			unambiguous = append(unambiguous, record)
+		}
+	}
+	dates := make([]string, 0, len(ambiguous))
+	for _, date := range ambiguous {
+		dates = append(dates, date)
+	}
+	sort.Strings(dates)
+	return unambiguous, &AmbiguousBillDatesError{Dates: dates}
 }
 
 func recognizedEmptyBillCollection(value any) bool {

@@ -749,3 +749,61 @@ func TestDocumentFailuresNameTheBrokenContractSafely(t *testing.T) {
 		t.Fatalf("unvalidated host leaked: %q", unsafe.Error())
 	}
 }
+
+func TestStrictBillSyncParserSetsAsideAmbiguousDates(t *testing.T) {
+	for _, body := range []string{
+		`[{"DocumentId":"opaque-one","BillDate":"2025-10-29"},{"DocumentId":"opaque-two","BillDate":"2025-10-29"},{"DocumentId":"opaque-three","BillDate":"2025-10-29"},{"DocumentId":"opaque-four","BillDate":"2026-12-01"}]`,
+		`<a data-document-id="opaque-one" data-bill-date="2025-10-29"></a><a data-document-id="opaque-two" data-bill-date="2025-10-29"></a><a data-document-id="opaque-four" data-bill-date="2026-12-01"></a>`,
+	} {
+		records, err := parseBillRecordsForSync([]byte(body))
+		var ambiguous *AmbiguousBillDatesError
+		if !errors.As(err, &ambiguous) || !errors.Is(err, ErrSelectionRequired) || strings.Contains(err.Error(), "opaque") {
+			t.Fatalf("err = %v, want ambiguous dates", err)
+		}
+		if len(ambiguous.Dates) != 1 || ambiguous.Dates[0] != "2025-10-29" {
+			t.Fatalf("ambiguous dates = %v", ambiguous.Dates)
+		}
+		if len(records) != 1 || records[0].Date != "2026-12-01" || records[0].documentID != "opaque-four" {
+			t.Fatalf("records = %#v", records)
+		}
+	}
+}
+
+func TestBillSyncListsAndDownloadsAroundAnAmbiguousOlderDate(t *testing.T) {
+	documentCalls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case billHistoryPath:
+			_, _ = io.WriteString(w, readFixture(t, "bill_history.html"))
+		case residentialBillHistoryPath:
+			_, _ = io.WriteString(w, `[{"BillDate":"2025-10-29","DocumentId":"opaque-one"},{"BillDate":"2025-10-29","DocumentId":"opaque-two"},{"BillDate":"2026-12-01","DocumentId":"opaque-three"}]`)
+		case billInsertImagePath:
+			documentCalls++
+			_, _ = io.WriteString(w, `{"url":"https://synthetic.blob.core.windows.net/bill.pdf?sig=synthetic"}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	client := testClient(t, server)
+	client.httpClient.Transport = roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Hostname() == "synthetic.blob.core.windows.net" {
+			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("%PDF-test")), Request: r}, nil
+		}
+		return http.DefaultTransport.RoundTrip(r)
+	})
+	session := billSession(t, server.URL)
+	bills, err := client.ListBillsForSync(context.Background(), session)
+	var ambiguous *AmbiguousBillDatesError
+	if !errors.As(err, &ambiguous) || len(bills) != 1 || bills[0].ID != localBillID("2026-12-01") {
+		t.Fatalf("strict list=%#v err=%v", bills, err)
+	}
+	var pdf strings.Builder
+	if err := client.DownloadBillForSync(context.Background(), session, localBillID("2026-12-01"), &pdf); err != nil || !strings.HasPrefix(pdf.String(), "%PDF-") {
+		t.Fatalf("unambiguous download = %q, %v", pdf.String(), err)
+	}
+	err = client.DownloadBillForSync(context.Background(), session, localBillID("2025-10-29"), io.Discard)
+	if !errors.Is(err, ErrSelectionRequired) || documentCalls != 1 {
+		t.Fatalf("ambiguous download err=%v documentCalls=%d", err, documentCalls)
+	}
+}
