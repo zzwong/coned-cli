@@ -301,10 +301,10 @@ func TestBillsDownloadExclusiveRaceKeepsExistingFile(t *testing.T) {
 	if err != nil || string(body) != existing {
 		t.Fatalf("raced output changed: %q err=%v", body, err)
 	}
-	matches, _ := filepath.Glob(filepath.Join(directory, ".atomicfile-*"))
-	if len(matches) != 0 {
+	if matches, _ := filepath.Glob(filepath.Join(directory, ".atomicfile-*")); len(matches) != 0 {
 		t.Fatalf("staging files remain: %v", matches)
 	}
+	assertDirectoryEntries(t, directory, "bill.pdf")
 }
 
 func TestBillsDownloadCallbackErrorKeepsSafeClassification(t *testing.T) {
@@ -320,14 +320,90 @@ func TestBillsDownloadCallbackErrorKeepsSafeClassification(t *testing.T) {
 			if _, statErr := os.Stat(output); !errors.Is(statErr, os.ErrNotExist) {
 				t.Fatalf("output remains: %v", statErr)
 			}
-			matches, _ := filepath.Glob(filepath.Join(directory, ".atomicfile-*"))
-			if len(matches) != 0 {
-				t.Fatalf("staging files remain: %v", matches)
-			}
+			assertDirectoryEntries(t, directory)
 		})
 	}
 }
 
+// TestBillsDownloadStreamErrorAndHelperFailureStayDistinct keeps the wrapped
+// service error and the output helper's own failure apart: only the former
+// keeps the bill classification.
+func TestBillsDownloadStreamErrorAndHelperFailureStayDistinct(t *testing.T) {
+	t.Run("wrapped stream error", func(t *testing.T) {
+		directory := t.TempDir()
+		service := &fakeBills{downloadErr: fmt.Errorf("stream detail: %w", coned.ErrBillNotFound)}
+		_, err := runWithDependencies(t, billsDependencies(t, service), "", "bills download "+publicBillID("2026-02-15")+" --output "+filepath.Join(directory, "bill.pdf"))
+		if !errors.Is(err, coned.ErrBillNotFound) || errors.Is(err, ErrOutputFailed) {
+			t.Fatalf("stream error = %v, want bill not found", err)
+		}
+		assertDirectoryEntries(t, directory)
+	})
+	t.Run("helper failure", func(t *testing.T) {
+		directory := t.TempDir()
+		blocker := filepath.Join(directory, "blocker")
+		if err := os.WriteFile(blocker, []byte("synthetic-blocker"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		service := &fakeBills{}
+		_, err := runWithDependencies(t, billsDependencies(t, service), "", "bills download "+publicBillID("2026-02-15")+" --output "+filepath.Join(blocker, "bill.pdf"))
+		if !errors.Is(err, ErrOutputFailed) || errors.Is(err, coned.ErrBillNotFound) {
+			t.Fatalf("helper error = %v, want output failed", err)
+		}
+		if service.downloadedID != "" {
+			t.Fatalf("download ran without a usable staging folder: %q", service.downloadedID)
+		}
+		assertDirectoryEntries(t, directory, "blocker")
+		body, readErr := os.ReadFile(blocker)
+		if readErr != nil || string(body) != "synthetic-blocker" {
+			t.Fatalf("blocker changed: %q err=%v", body, readErr)
+		}
+	})
+}
+
+// TestBillsDownloadRejectsAmbiguousParentFolder covers a destination whose raw
+// parent, the folder the shared writer stages in, is not filepath.Dir.
+func TestBillsDownloadRejectsAmbiguousParentFolder(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "other", "nested"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// link/.. resolves to root/other, while filepath.Dir reports root/actual.
+	if err := os.Symlink(filepath.Join(root, "other", "nested"), filepath.Join(root, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(root, "actual"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(root, "other", "actual"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Build the path without cleaning: filepath.Join would drop "link/..".
+	output := filepath.Join(root, "link") + "/../actual/bill.pdf"
+	code, stdout, stderr := executeEnvelopeForTest(t, billsDependencies(t, &fakeBills{}), "", "--json-envelope", "bills", "download", publicBillID("2026-02-15"), "--output", output)
+	got := decodeEnvelopeForTest(t, stdout)
+	if code != 1 || got["error"].(map[string]any)["code"] != "output_failed" || stderr != "" {
+		t.Fatalf("ambiguous code=%d envelope=%#v stderr=%q", code, got, stderr)
+	}
+	assertDirectoryEntries(t, filepath.Join(root, "actual"))
+	assertDirectoryEntries(t, filepath.Join(root, "other", "actual"))
+	assertDirectoryEntries(t, filepath.Join(root, "other"), "actual", "nested")
+}
+
+// assertDirectoryEntries compares a directory with the exact names expected.
+func assertDirectoryEntries(t *testing.T, directory string, want ...string) {
+	t.Helper()
+	entries, err := os.ReadDir(directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		names = append(names, entry.Name())
+	}
+	if fmt.Sprint(names) != fmt.Sprint(want) {
+		t.Fatalf("directory %s = %v, want %v", directory, names, want)
+	}
+}
 func TestBillsListRejectsPersistedExpiredSession(t *testing.T) {
 	clock := time.Date(2026, 7, 12, 0, 0, 0, 0, time.UTC)
 	store := securestore.NewMemoryStore()

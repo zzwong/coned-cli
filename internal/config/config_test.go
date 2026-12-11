@@ -161,9 +161,49 @@ func TestSaveReportsPublicationFailureAndCleansStaging(t *testing.T) {
 	if err != nil || !info.IsDir() {
 		t.Fatalf("destination changed: %v, %v", info, err)
 	}
-	matches, _ := filepath.Glob(filepath.Join(dir, ".atomicfile-*"))
-	if len(matches) != 0 {
-		t.Fatalf("staging files remain: %v", matches)
+	assertEntries(t, dir, "config.json")
+}
+
+// TestSaveRejectsAmbiguousParentFolder covers a destination whose raw parent,
+// the folder the shared writer stages in, is not filepath.Dir.
+func TestSaveRejectsAmbiguousParentFolder(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "other", "nested"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// link/.. resolves to root/other, while filepath.Dir reports root/actual.
+	if err := os.Symlink(filepath.Join(root, "other", "nested"), filepath.Join(root, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(root, "other", "actual"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Build the path without cleaning: filepath.Join would drop "link/..".
+	path := filepath.Join(root, "link") + "/../actual/config.json"
+	cfg := Config{BaseURL: "https://valid.example", Profile: "valid", RequestTimeout: time.Second}
+	if err := cfg.Save(path); err == nil || !strings.Contains(err.Error(), "output path folder is ambiguous") {
+		t.Fatalf("Save error = %v, want an ambiguous folder", err)
+	}
+	// The prepared folder stays empty and the folder beside the symlink
+	// target gains nothing.
+	assertEntries(t, filepath.Join(root, "actual"))
+	assertEntries(t, filepath.Join(root, "other", "actual"))
+	assertEntries(t, filepath.Join(root, "other"), "actual", "nested")
+}
+
+// assertEntries compares a directory with the exact names expected.
+func assertEntries(t *testing.T, directory string, want ...string) {
+	t.Helper()
+	entries, err := os.ReadDir(directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		names = append(names, entry.Name())
+	}
+	if strings.Join(names, ",") != strings.Join(want, ",") {
+		t.Fatalf("directory %s = %v, want %v", directory, names, want)
 	}
 }
 

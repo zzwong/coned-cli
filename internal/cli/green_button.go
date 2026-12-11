@@ -17,6 +17,7 @@ import (
 	"github.com/zzwong/coned-cli/internal/atomicfile"
 	"github.com/zzwong/coned-cli/internal/auth"
 	"github.com/zzwong/coned-cli/internal/coned"
+	"github.com/zzwong/coned-cli/internal/outputpath"
 )
 
 type GreenButtonService interface {
@@ -133,22 +134,30 @@ func greenExport(cmd *cobra.Command, o *Options, d Dependencies, format, from, t
 		if e := checkOutputTarget(output, false); e != nil {
 			return e
 		}
-		in, e := os.Open(spool)
-		if e != nil {
-			return outputFailedError()
+		// The shared writer stages in the raw parent rather than filepath.Dir.
+		if e := outputpath.CheckParent(output); e != nil {
+			return outputParentError(e)
 		}
-		defer func() { _ = in.Close() }()
 		hasher := sha256.New()
 		var count int64
 		var writeErr error
 		e = atomicfile.WriteFileExclusive(output, func(w io.Writer) error {
-			var copyErr error
-			count, copyErr = io.Copy(io.MultiWriter(w, hasher), in)
-			if copyErr == nil {
-				copyErr = in.Close()
+			// The spool stays open only while staging, and a copy error keeps
+			// precedence over the close error.
+			in, openErr := os.Open(spool)
+			if openErr != nil {
+				writeErr = openErr
+				return openErr
 			}
-			writeErr = copyErr
-			return copyErr
+			n, copyErr := io.Copy(io.MultiWriter(w, hasher), in)
+			count = n
+			closeErr := in.Close()
+			if copyErr != nil {
+				writeErr = copyErr
+				return copyErr
+			}
+			writeErr = closeErr
+			return closeErr
 		}, 0o600)
 		if e != nil {
 			if writeErr != nil {

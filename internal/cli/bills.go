@@ -19,6 +19,7 @@ import (
 	"github.com/zzwong/coned-cli/internal/atomicfile"
 	"github.com/zzwong/coned-cli/internal/auth"
 	"github.com/zzwong/coned-cli/internal/coned"
+	"github.com/zzwong/coned-cli/internal/outputpath"
 	"github.com/zzwong/coned-cli/internal/securestore"
 )
 
@@ -131,12 +132,17 @@ func downloadBill(cmd *cobra.Command, options *Options, deps Dependencies, id, o
 	if err := checkOutputTarget(output, false); err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(cmd.Context(), options.Timeout)
-	defer cancel()
+	// The shared writer stages in the raw parent rather than filepath.Dir.
+	if err := outputpath.CheckParent(output); err != nil {
+		return outputParentError(err)
+	}
 	hasher := sha256.New()
 	recorder := &outputRecorder{}
 	var downloadErr error
 	write := func(w io.Writer) error {
+		// The timeout covers the transfer, not staging.
+		ctx, cancel := context.WithTimeout(cmd.Context(), options.Timeout)
+		defer cancel()
 		recorder.writer = io.MultiWriter(w, hasher)
 		destination := w
 		if deps.Envelope {

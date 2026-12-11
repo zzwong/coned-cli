@@ -171,10 +171,51 @@ func TestGreenButtonDownloadConflictAndForce(t *testing.T) {
 	if err != nil || string(body) == existing {
 		t.Fatalf("force did not replace output: %q err=%v", body, err)
 	}
-	matches, _ := filepath.Glob(filepath.Join(destinations, ".atomicfile-*"))
-	if len(matches) != 0 {
-		t.Fatalf("staging files remain: %v", matches)
+	assertDirectoryEntries(t, destinations, "usage.zip")
+}
+
+// TestGreenButtonDownloadRejectsAmbiguousParentFolder covers a destination
+// whose raw parent, the folder the shared writer stages in, is not filepath.Dir.
+func TestGreenButtonDownloadRejectsAmbiguousParentFolder(t *testing.T) {
+	_, deps := greenButtonDeps(t)
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "other", "nested"), 0o755); err != nil {
+		t.Fatal(err)
 	}
+	// link/.. resolves to root/other, while filepath.Dir reports root/actual.
+	if err := os.Symlink(filepath.Join(root, "other", "nested"), filepath.Join(root, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(root, "actual"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(root, "other", "actual"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Build the path without cleaning: filepath.Join would drop "link/..".
+	output := filepath.Join(root, "link") + "/../actual/usage.zip"
+	code, stdout, stderr := executeEnvelopeForTest(t, deps, "", "--json-envelope", "green-button", "download", "--format", "csv", "--output", output)
+	got := decodeEnvelopeForTest(t, stdout)
+	if code != 1 || got["error"].(map[string]any)["code"] != "output_failed" || stderr != "" {
+		t.Fatalf("ambiguous code=%d envelope=%#v stderr=%q", code, got, stderr)
+	}
+	assertDirectoryEntries(t, filepath.Join(root, "actual"))
+	assertDirectoryEntries(t, filepath.Join(root, "other", "actual"))
+	assertDirectoryEntries(t, filepath.Join(root, "other"), "actual", "nested")
+}
+
+// TestGreenButtonDownloadFailureLeavesFolderUnchanged asserts the full folder
+// contents after a failed download rather than staging names alone.
+func TestGreenButtonDownloadFailureLeavesFolderUnchanged(t *testing.T) {
+	_, deps := greenButtonDeps(t)
+	destinations := t.TempDir()
+	// The destination folder does not exist, so nothing may be created for it.
+	output := filepath.Join(destinations, "missing", "usage.zip")
+	_, err := runWithDependencies(t, deps, "", "green-button download --format csv --output "+output)
+	if !errors.Is(err, ErrOutputFailed) {
+		t.Fatalf("download error = %v, want output failed", err)
+	}
+	assertDirectoryEntries(t, destinations)
 }
 
 func TestGreenButtonInspectFailureDiscardsPartialMetadata(t *testing.T) {

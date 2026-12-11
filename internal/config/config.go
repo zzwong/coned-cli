@@ -13,6 +13,7 @@ import (
 
 	"github.com/zzwong/coned-cli/internal/atomicfile"
 	"github.com/zzwong/coned-cli/internal/identity"
+	"github.com/zzwong/coned-cli/internal/outputpath"
 )
 
 const (
@@ -124,6 +125,11 @@ func (c Config) Save(path string) error {
 
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return fmt.Errorf("create config directory: %w", err)
+	}
+	// The shared writer stages in the raw parent. A symlink followed by ".."
+	// can make that a different directory than the one just prepared.
+	if err := outputpath.CheckParent(path); err != nil {
+		return fmt.Errorf("write config: %w", err)
 	}
 	return atomicfile.WriteFileAtomic(path, data, 0o600)
 }
