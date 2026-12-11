@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -154,8 +155,8 @@ func TestSaveReportsPublicationFailureAndCleansStaging(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := Config{BaseURL: "https://valid.example", Profile: "valid", RequestTimeout: time.Second}
-	if err := cfg.Save(path); err == nil {
-		t.Fatal("Save replaced a directory")
+	if err := cfg.Save(path); err == nil || !strings.Contains(err.Error(), "write config") {
+		t.Fatalf("Save error = %v, want a wrapped write config error", err)
 	}
 	info, err := os.Stat(path)
 	if err != nil || !info.IsDir() {
@@ -167,6 +168,10 @@ func TestSaveReportsPublicationFailureAndCleansStaging(t *testing.T) {
 // TestSaveRejectsAmbiguousParentFolder covers a destination whose raw parent,
 // the folder the shared writer stages in, is not filepath.Dir.
 func TestSaveRejectsAmbiguousParentFolder(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		// Symlink creation needs a privilege there, and link/.. resolves differently.
+		t.Skip("ambiguous parent folders need Unix symlink resolution")
+	}
 	root := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(root, "other", "nested"), 0o755); err != nil {
 		t.Fatal(err)

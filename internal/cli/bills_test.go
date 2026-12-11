@@ -13,8 +13,10 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/zzwong/coned-cli/internal/auth"
@@ -218,39 +220,9 @@ func TestConcreteDownloadFailuresCleanUpAtCLILayer(t *testing.T) {
 		{"oversized response", `{"url":"https://synthetic.blob.core.windows.net/bill.pdf?sig=synthetic"}`, func() io.Reader { return io.MultiReader(strings.NewReader("%PDF-"), cliEndlessReader{}) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				switch r.URL.Path {
-				case "/en/accounts-billing/billing-history":
-					_, _ = io.WriteString(w, `<input name="AccountMAID" value="synthetic-maid">`)
-				case "/sitecore/api/ssc/ConEdWeb-Foundation-MyAccount-Areas-BillingHistory-BillingHistoryAPI/User/0/GetResidentialBillHistory":
-					_, _ = io.WriteString(w, `[{"BillDate":"2026-02-15","DocumentId":"opaque-synthetic"}]`)
-				case "/sitecore/api/ssc/ConEdWeb-Foundation-MyAccount-Areas-BillingHistory-BillingHistoryAPI/User/0/BillInsertImage":
-					_, _ = io.WriteString(w, tc.documentResponse)
-				default:
-					http.NotFound(w, r)
-				}
-			}))
-			defer server.Close()
-			client, err := coned.NewClient(coned.Options{BaseURL: server.URL, InsecureLoopbackForTests: true, Transport: cliRoundTripper(func(r *http.Request) (*http.Response, error) {
-				if r.URL.Hostname() == "synthetic.blob.core.windows.net" {
-					return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(tc.pdf()), Request: r}, nil
-				}
-				return http.DefaultTransport.RoundTrip(r)
-			})})
-			if err != nil {
-				t.Fatal(err)
-			}
-			u, err := url.Parse(server.URL)
-			if err != nil {
-				t.Fatal(err)
-			}
-			store := securestore.NewMemoryStore()
-			session := auth.Session{Cookies: []auth.Cookie{{Name: "CE_AUTH", Value: "synthetic", Domain: u.Hostname(), Path: "/"}}}
-			if err := auth.SaveSession(store, "default", session); err != nil {
-				t.Fatal(err)
-			}
+			deps := concreteBillDependencies(t, tc.documentResponse, tc.pdf)
 			output := filepath.Join(t.TempDir(), "bill.pdf")
-			_, err = runWithDependencies(t, Dependencies{Store: store, Bills: client, Clock: time.Now}, "", "bills download "+publicBillID("2026-02-15")+" --output "+output)
+			_, err := runWithDependencies(t, deps, "", "bills download "+publicBillID("2026-02-15")+" --output "+output)
 			if !errors.Is(err, coned.ErrProtocolChanged) {
 				t.Fatalf("download error = %v", err)
 			}
@@ -263,6 +235,45 @@ func TestConcreteDownloadFailuresCleanUpAtCLILayer(t *testing.T) {
 			}
 		})
 	}
+}
+
+// concreteBillDependencies builds the real client against a synthetic provider.
+// The document response and the PDF body stay under the test's control, so a
+// failure can be induced at a chosen step of the download.
+func concreteBillDependencies(t *testing.T, documentResponse string, pdf func() io.Reader) Dependencies {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/en/accounts-billing/my-account/bill-history-assistance":
+			_, _ = io.WriteString(w, `<div data-account-maid="synthetic-maid" data-sc-id="synthetic-sitecore"></div>`)
+		case "/en/accounts-billing/my-account/bill-history-assistance/billing-types/billing-residential":
+			_, _ = io.WriteString(w, `[{"BillDate":"2026-02-15","DocumentId":"opaque-synthetic"}]`)
+		case "/sitecore/api/ssc/ConEdWeb-Feature-Maui-Areas-MauiAPI/AccountPrograms/0/BillInsertImage":
+			_, _ = io.WriteString(w, documentResponse)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+	client, err := coned.NewClient(coned.Options{BaseURL: server.URL, InsecureLoopbackForTests: true, Transport: cliRoundTripper(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Hostname() == "synthetic.blob.core.windows.net" {
+			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(pdf()), Request: r}, nil
+		}
+		return http.DefaultTransport.RoundTrip(r)
+	})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := securestore.NewMemoryStore()
+	session := auth.Session{Cookies: []auth.Cookie{{Name: "CE_AUTH", Value: "synthetic", Domain: u.Hostname(), Path: "/"}}}
+	if err := auth.SaveSession(store, "default", session); err != nil {
+		t.Fatal(err)
+	}
+	return Dependencies{Store: store, Bills: client, Clock: time.Now}
 }
 
 func TestBillsDownloadRenameFailureCleansTempFile(t *testing.T) {
@@ -325,44 +336,82 @@ func TestBillsDownloadCallbackErrorKeepsSafeClassification(t *testing.T) {
 	}
 }
 
-// TestBillsDownloadStreamErrorAndHelperFailureStayDistinct keeps the wrapped
-// service error and the output helper's own failure apart: only the former
-// keeps the bill classification.
+// TestBillsDownloadStreamErrorAndHelperFailureStayDistinct keeps a stream
+// failure inside the shared writer's callback apart from the writer's own
+// publication failure: only the former keeps the bill classification. Both are
+// induced after the destination preflights pass.
 func TestBillsDownloadStreamErrorAndHelperFailureStayDistinct(t *testing.T) {
-	t.Run("wrapped stream error", func(t *testing.T) {
+	t.Run("stream error after the callback starts", func(t *testing.T) {
 		directory := t.TempDir()
-		service := &fakeBills{downloadErr: fmt.Errorf("stream detail: %w", coned.ErrBillNotFound)}
-		_, err := runWithDependencies(t, billsDependencies(t, service), "", "bills download "+publicBillID("2026-02-15")+" --output "+filepath.Join(directory, "bill.pdf"))
-		if !errors.Is(err, coned.ErrBillNotFound) || errors.Is(err, ErrOutputFailed) {
-			t.Fatalf("stream error = %v, want bill not found", err)
+		output := filepath.Join(directory, "bill.pdf")
+		// The body delivers a PDF prefix and then fails, so the callback has
+		// staged a file and written bytes when the service gives up.
+		body := &cliCountingReader{reader: io.MultiReader(strings.NewReader("%PDF-partial"), iotest.ErrReader(errors.New("synthetic stream break")))}
+		deps := concreteBillDependencies(t, `{"url":"https://synthetic.blob.core.windows.net/bill.pdf?sig=synthetic"}`, func() io.Reader { return body })
+		_, err := runWithDependencies(t, deps, "", "bills download "+publicBillID("2026-02-15")+" --output "+output)
+		if body.read == 0 {
+			t.Fatal("the stream failed before the writer received bytes")
+		}
+		var downloadErr *coned.BillDownloadError
+		if !errors.As(err, &downloadErr) || !errors.Is(err, coned.ErrTransport) {
+			t.Fatalf("stream error = %v, want a bill download error carrying the transport classification", err)
+		}
+		if errors.Is(err, ErrOutputFailed) || errors.Is(err, ErrOutputConflict) || strings.Contains(err.Error(), "synthetic stream break") {
+			t.Fatalf("stream error = %v, want the billing classification without the writer or provider detail", err)
+		}
+		if _, statErr := os.Stat(output); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("a partial stream installed an output: %v", statErr)
 		}
 		assertDirectoryEntries(t, directory)
 	})
-	t.Run("helper failure", func(t *testing.T) {
+	t.Run("publication failure after the preflights", func(t *testing.T) {
 		directory := t.TempDir()
-		blocker := filepath.Join(directory, "blocker")
-		if err := os.WriteFile(blocker, []byte("synthetic-blocker"), 0o600); err != nil {
-			t.Fatal(err)
+		output := filepath.Join(directory, "bill.pdf")
+		// The hook runs with the callback, after both preflights passed and the
+		// shared writer staged a file. Removing the staged file makes
+		// publication fail with an error other than fs.ErrExist.
+		service := &fakeBills{onDownload: func() {
+			matches, _ := filepath.Glob(filepath.Join(directory, ".atomicfile-*"))
+			if len(matches) != 1 {
+				t.Errorf("staging files = %v, want one", matches)
+			}
+			for _, name := range matches {
+				if err := os.Remove(name); err != nil {
+					t.Errorf("remove staged file: %v", err)
+				}
+			}
+		}}
+		_, err := runWithDependencies(t, billsDependencies(t, service), "", "bills download "+publicBillID("2026-02-15")+" --output "+output)
+		var downloadErr *coned.BillDownloadError
+		if !errors.Is(err, ErrOutputFailed) || errors.Is(err, ErrOutputConflict) || errors.As(err, &downloadErr) {
+			t.Fatalf("publication error = %v, want a plain output failure", err)
 		}
-		service := &fakeBills{}
-		_, err := runWithDependencies(t, billsDependencies(t, service), "", "bills download "+publicBillID("2026-02-15")+" --output "+filepath.Join(blocker, "bill.pdf"))
-		if !errors.Is(err, ErrOutputFailed) || errors.Is(err, coned.ErrBillNotFound) {
-			t.Fatalf("helper error = %v, want output failed", err)
+		if service.downloadedID == "" {
+			t.Fatal("download did not run, so the preflights never passed")
 		}
-		if service.downloadedID != "" {
-			t.Fatalf("download ran without a usable staging folder: %q", service.downloadedID)
-		}
-		assertDirectoryEntries(t, directory, "blocker")
-		body, readErr := os.ReadFile(blocker)
-		if readErr != nil || string(body) != "synthetic-blocker" {
-			t.Fatalf("blocker changed: %q err=%v", body, readErr)
-		}
+		assertDirectoryEntries(t, directory)
 	})
+}
+
+// cliCountingReader records how many bytes the shared writer's source produced.
+type cliCountingReader struct {
+	reader io.Reader
+	read   int
+}
+
+func (r *cliCountingReader) Read(p []byte) (int, error) {
+	n, err := r.reader.Read(p)
+	r.read += n
+	return n, err
 }
 
 // TestBillsDownloadRejectsAmbiguousParentFolder covers a destination whose raw
 // parent, the folder the shared writer stages in, is not filepath.Dir.
 func TestBillsDownloadRejectsAmbiguousParentFolder(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		// Symlink creation needs a privilege there, and link/.. resolves differently.
+		t.Skip("ambiguous parent folders need Unix symlink resolution")
+	}
 	root := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(root, "other", "nested"), 0o755); err != nil {
 		t.Fatal(err)

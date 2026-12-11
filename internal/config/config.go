@@ -131,5 +131,8 @@ func (c Config) Save(path string) error {
 	if err := outputpath.CheckParent(path); err != nil {
 		return fmt.Errorf("write config: %w", err)
 	}
-	return atomicfile.WriteFileAtomic(path, data, 0o600)
+	if err := atomicfile.WriteFileAtomic(path, data, 0o600); err != nil {
+		return fmt.Errorf("write config: %w", err)
+	}
+	return nil
 }

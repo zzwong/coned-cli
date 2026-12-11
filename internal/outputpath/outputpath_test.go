@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -26,6 +27,10 @@ func TestCheckParent(t *testing.T) {
 		}
 	})
 	t.Run("symlink with dot dot", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			// Symlink creation needs a privilege there, and link/.. resolves differently.
+			t.Skip("ambiguous parent folders need Unix symlink resolution")
+		}
 		root := t.TempDir()
 		if err := os.MkdirAll(filepath.Join(root, "other", "nested"), 0o755); err != nil {
 			t.Fatal(err)

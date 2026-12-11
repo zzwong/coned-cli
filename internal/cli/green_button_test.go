@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -164,8 +165,12 @@ func TestGreenButtonDownloadConflictAndForce(t *testing.T) {
 		t.Fatalf("force download = %q, %v", output, err)
 	}
 	info, err := os.Stat(destination)
-	if err != nil || info.Mode().Perm() != 0o600 {
-		t.Fatalf("force stat = %v, %v", info, err)
+	if err != nil {
+		t.Fatalf("force stat = %v", err)
+	}
+	// Windows reports only the read-only bit, so the Unix mode is not asserted there.
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+		t.Fatalf("force stat = %v, want mode 600", info)
 	}
 	body, err = os.ReadFile(destination)
 	if err != nil || string(body) == existing {
@@ -177,6 +182,10 @@ func TestGreenButtonDownloadConflictAndForce(t *testing.T) {
 // TestGreenButtonDownloadRejectsAmbiguousParentFolder covers a destination
 // whose raw parent, the folder the shared writer stages in, is not filepath.Dir.
 func TestGreenButtonDownloadRejectsAmbiguousParentFolder(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		// Symlink creation needs a privilege there, and link/.. resolves differently.
+		t.Skip("ambiguous parent folders need Unix symlink resolution")
+	}
 	_, deps := greenButtonDeps(t)
 	root := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(root, "other", "nested"), 0o755); err != nil {

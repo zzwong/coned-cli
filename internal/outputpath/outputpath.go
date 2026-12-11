@@ -19,6 +19,12 @@ var ErrAmbiguousFolder = errors.New("output path folder is ambiguous")
 // two differ: the writer would stage and publish beside the symlink target
 // instead of beside the prepared destination. The path is only read, never
 // cleaned or rewritten, so the writer keeps the caller's spelling.
+//
+// The check is a snapshot. It observes both directories once and holds nothing
+// open, so the parent and its ancestors must stay trusted and stable for the
+// whole write. When that cannot be assumed, the caller has to hold the verified
+// directory open and write relative to it; checking the path again does not
+// close the gap.
 func CheckParent(path string) error {
 	parent, _ := filepath.Split(path)
 	if parent == "" {
