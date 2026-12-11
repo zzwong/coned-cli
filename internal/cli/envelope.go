@@ -17,6 +17,7 @@ import (
 
 	"github.com/zzwong/coned-cli/internal/auth"
 	"github.com/zzwong/coned-cli/internal/coned"
+	"github.com/zzwong/coned-cli/internal/outputpath"
 )
 
 const envelopeSchemaVersion = 1
@@ -99,6 +100,22 @@ func outputConflictError() error {
 
 func outputFailedError() error {
 	return &errorClass{legacy: coned.ErrProtocolChanged, code: "output_failed"}
+}
+
+// outputAmbiguousError keeps the output_failed code while naming the
+// destination problem for callers of the legacy error.
+func outputAmbiguousError() error {
+	return &errorClass{legacy: fmt.Errorf("%w: %w", outputpath.ErrAmbiguousFolder, coned.ErrProtocolChanged), code: "output_failed"}
+}
+
+// outputParentError classifies a destination-parent check: an ambiguous folder
+// keeps its name, while a missing or unreadable folder is an ordinary output
+// failure.
+func outputParentError(err error) error {
+	if errors.Is(err, outputpath.ErrAmbiguousFolder) {
+		return outputAmbiguousError()
+	}
+	return outputFailedError()
 }
 
 func unsupportedPlatformError() error {

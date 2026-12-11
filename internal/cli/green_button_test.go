@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -138,6 +139,92 @@ func TestGreenButtonUppercaseFormatsRemainCompatibleInBothModes(t *testing.T) {
 	if code != 0 || got["ok"] != true || data["format"] != "csv" || data["path"] != envelopePath || stderr != "" {
 		t.Fatalf("envelope uppercase download: code=%d envelope=%#v stderr=%q", code, got, stderr)
 	}
+}
+
+func TestGreenButtonDownloadConflictAndForce(t *testing.T) {
+	_, deps := greenButtonDeps(t)
+	destinations := t.TempDir()
+	destination := filepath.Join(destinations, "usage.zip")
+	const existing = "existing-synthetic-zip"
+	if err := os.WriteFile(destination, []byte(existing), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	code, stdout, stderr := executeEnvelopeForTest(t, deps, "", "--json-envelope", "green-button", "download", "--format", "csv", "--output", destination)
+	got := decodeEnvelopeForTest(t, stdout)
+	if code != 1 || got["error"].(map[string]any)["code"] != "output_conflict" || stderr != "" {
+		t.Fatalf("conflict code=%d envelope=%#v stderr=%q", code, got, stderr)
+	}
+	body, err := os.ReadFile(destination)
+	if err != nil || string(body) != existing {
+		t.Fatalf("existing output changed: %q err=%v", body, err)
+	}
+
+	output, err := runWithDependencies(t, deps, "", "green-button download --format csv --output "+destination+" --force")
+	if err != nil || strings.TrimSpace(output) != destination {
+		t.Fatalf("force download = %q, %v", output, err)
+	}
+	info, err := os.Stat(destination)
+	if err != nil {
+		t.Fatalf("force stat = %v", err)
+	}
+	// Windows reports only the read-only bit, so the Unix mode is not asserted there.
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+		t.Fatalf("force stat = %v, want mode 600", info)
+	}
+	body, err = os.ReadFile(destination)
+	if err != nil || string(body) == existing {
+		t.Fatalf("force did not replace output: %q err=%v", body, err)
+	}
+	assertDirectoryEntries(t, destinations, "usage.zip")
+}
+
+// TestGreenButtonDownloadRejectsAmbiguousParentFolder covers a destination
+// whose raw parent, the folder the shared writer stages in, is not filepath.Dir.
+func TestGreenButtonDownloadRejectsAmbiguousParentFolder(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		// Symlink creation needs a privilege there, and link/.. resolves differently.
+		t.Skip("ambiguous parent folders need Unix symlink resolution")
+	}
+	_, deps := greenButtonDeps(t)
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "other", "nested"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// link/.. resolves to root/other, while filepath.Dir reports root/actual.
+	if err := os.Symlink(filepath.Join(root, "other", "nested"), filepath.Join(root, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(root, "actual"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(root, "other", "actual"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Build the path without cleaning: filepath.Join would drop "link/..".
+	output := filepath.Join(root, "link") + "/../actual/usage.zip"
+	code, stdout, stderr := executeEnvelopeForTest(t, deps, "", "--json-envelope", "green-button", "download", "--format", "csv", "--output", output)
+	got := decodeEnvelopeForTest(t, stdout)
+	if code != 1 || got["error"].(map[string]any)["code"] != "output_failed" || stderr != "" {
+		t.Fatalf("ambiguous code=%d envelope=%#v stderr=%q", code, got, stderr)
+	}
+	assertDirectoryEntries(t, filepath.Join(root, "actual"))
+	assertDirectoryEntries(t, filepath.Join(root, "other", "actual"))
+	assertDirectoryEntries(t, filepath.Join(root, "other"), "actual", "nested")
+}
+
+// TestGreenButtonDownloadFailureLeavesFolderUnchanged asserts the full folder
+// contents after a failed download rather than staging names alone.
+func TestGreenButtonDownloadFailureLeavesFolderUnchanged(t *testing.T) {
+	_, deps := greenButtonDeps(t)
+	destinations := t.TempDir()
+	// The destination folder does not exist, so nothing may be created for it.
+	output := filepath.Join(destinations, "missing", "usage.zip")
+	_, err := runWithDependencies(t, deps, "", "green-button download --format csv --output "+output)
+	if !errors.Is(err, ErrOutputFailed) {
+		t.Fatalf("download error = %v, want output failed", err)
+	}
+	assertDirectoryEntries(t, destinations)
 }
 
 func TestGreenButtonInspectFailureDiscardsPartialMetadata(t *testing.T) {
