@@ -188,10 +188,7 @@ func TestBillsDownloadFailureLeavesNoOutputAndErrorsStaySafe(t *testing.T) {
 			if _, err := os.Stat(output); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("output remains: %v", err)
 			}
-			matches, _ := filepath.Glob(filepath.Join(directory, ".coned-bill-*"))
-			if len(matches) != 0 {
-				t.Fatalf("temporary files remain: %v", matches)
-			}
+			assertDirectoryEntries(t, directory)
 		})
 	}
 }
@@ -221,7 +218,8 @@ func TestConcreteDownloadFailuresCleanUpAtCLILayer(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			deps := concreteBillDependencies(t, tc.documentResponse, tc.pdf)
-			output := filepath.Join(t.TempDir(), "bill.pdf")
+			directory := t.TempDir()
+			output := filepath.Join(directory, "bill.pdf")
 			_, err := runWithDependencies(t, deps, "", "bills download "+publicBillID("2026-02-15")+" --output "+output)
 			if !errors.Is(err, coned.ErrProtocolChanged) {
 				t.Fatalf("download error = %v", err)
@@ -229,10 +227,7 @@ func TestConcreteDownloadFailuresCleanUpAtCLILayer(t *testing.T) {
 			if _, statErr := os.Stat(output); !errors.Is(statErr, os.ErrNotExist) {
 				t.Fatalf("output remains: %v", statErr)
 			}
-			matches, _ := filepath.Glob(filepath.Join(filepath.Dir(output), ".coned-bill-*"))
-			if len(matches) != 0 {
-				t.Fatalf("temporary files remain: %v", matches)
-			}
+			assertDirectoryEntries(t, directory)
 		})
 	}
 }
@@ -365,6 +360,10 @@ func TestBillsDownloadStreamErrorAndHelperFailureStayDistinct(t *testing.T) {
 		assertDirectoryEntries(t, directory)
 	})
 	t.Run("publication failure after the preflights", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			// The hook removes a file the writer still has open, and an open file cannot be removed there.
+			t.Skip("publication failure needs removing an open file")
+		}
 		directory := t.TempDir()
 		output := filepath.Join(directory, "bill.pdf")
 		// The hook runs with the callback, after both preflights passed and the
