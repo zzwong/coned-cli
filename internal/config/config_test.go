@@ -147,6 +147,26 @@ func TestSaveRejectsInvalidValuesWithoutReplacingExistingConfig(t *testing.T) {
 	}
 }
 
+func TestSaveReportsPublicationFailureAndCleansStaging(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{BaseURL: "https://valid.example", Profile: "valid", RequestTimeout: time.Second}
+	if err := cfg.Save(path); err == nil {
+		t.Fatal("Save replaced a directory")
+	}
+	info, err := os.Stat(path)
+	if err != nil || !info.IsDir() {
+		t.Fatalf("destination changed: %v, %v", info, err)
+	}
+	matches, _ := filepath.Glob(filepath.Join(dir, ".atomicfile-*"))
+	if len(matches) != 0 {
+		t.Fatalf("staging files remain: %v", matches)
+	}
+}
+
 func TestLoadRejectsMalformedJSON(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.json")
 	if err := os.WriteFile(path, []byte("{not json"), 0600); err != nil {

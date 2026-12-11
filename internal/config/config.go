@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/zzwong/coned-cli/internal/atomicfile"
 	"github.com/zzwong/coned-cli/internal/identity"
 )
 
@@ -124,30 +125,5 @@ func (c Config) Save(path string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return fmt.Errorf("create config directory: %w", err)
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".config-*.tmp")
-	if err != nil {
-		return fmt.Errorf("create temporary config: %w", err)
-	}
-	tmpName := tmp.Name()
-	defer func() { _ = os.Remove(tmpName) }()
-
-	if err := tmp.Chmod(0600); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("set config permissions: %w", err)
-	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("write config: %w", err)
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("sync config: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("close config: %w", err)
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		return fmt.Errorf("replace config: %w", err)
-	}
-	return nil
+	return atomicfile.WriteFileAtomic(path, data, 0o600)
 }

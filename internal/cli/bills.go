@@ -16,6 +16,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/zzwong/coned-cli/internal/atomicfile"
 	"github.com/zzwong/coned-cli/internal/auth"
 	"github.com/zzwong/coned-cli/internal/coned"
 	"github.com/zzwong/coned-cli/internal/securestore"
@@ -121,7 +122,55 @@ func downloadBill(cmd *cobra.Command, options *Options, deps Dependencies, id, o
 	if output == "" {
 		output = "coned-bill-" + date + ".pdf"
 	}
-	file, temp, err := newOutputFile(output, force)
+	if force {
+		return replaceBill(cmd, options, deps, session, id, output)
+	}
+
+	// The preflight rejects every existing target before any bytes are staged.
+	// The link inside WriteFileExclusive still decides if one appears later.
+	if err := checkOutputTarget(output, false); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(cmd.Context(), options.Timeout)
+	defer cancel()
+	hasher := sha256.New()
+	recorder := &outputRecorder{}
+	var downloadErr error
+	write := func(w io.Writer) error {
+		recorder.writer = io.MultiWriter(w, hasher)
+		destination := w
+		if deps.Envelope {
+			destination = recorder
+		}
+		downloadErr = deps.Bills.DownloadBill(ctx, session, id, destination)
+		return downloadErr
+	}
+	if err := atomicfile.WriteFileExclusive(output, write, 0o600); err != nil {
+		// A service or stream error keeps its safe billing classification;
+		// staging and publication failures use the output error codes.
+		if downloadErr != nil {
+			return safeBillError(downloadErr)
+		}
+		if errors.Is(err, os.ErrExist) {
+			return outputConflictError()
+		}
+		return outputFailedError()
+	}
+	if deps.Envelope {
+		setEnvelopeData(deps, map[string]any{
+			"bill_id": id, "path": output, "bytes": recorder.bytes,
+			"sha256": hex.EncodeToString(hasher.Sum(nil)),
+		})
+		return nil
+	}
+	_, err = fmt.Fprintln(cmd.OutOrStdout(), output)
+	return err
+}
+
+// replaceBill keeps the streaming temporary-file path for --force because
+// WriteFileExclusive cannot replace an existing file.
+func replaceBill(cmd *cobra.Command, options *Options, deps Dependencies, session auth.Session, id, output string) error {
+	file, temp, err := newOutputFile(output, true)
 	if err != nil {
 		return err
 	}
@@ -150,7 +199,7 @@ func downloadBill(cmd *cobra.Command, options *Options, deps Dependencies, id, o
 	if err := file.Close(); err != nil {
 		return outputFailedError()
 	}
-	if err := publishOutput(temp, output, force); err != nil {
+	if err := publishOutput(temp, output, true); err != nil {
 		return err
 	}
 	keep = true
@@ -203,13 +252,8 @@ func publishOutput(temp, output string, force bool) error {
 }
 
 func newOutputFile(output string, force bool) (*os.File, string, error) {
-	info, err := os.Lstat(output)
-	if err == nil {
-		if info.IsDir() || !info.Mode().IsRegular() || !force {
-			return nil, "", outputConflictError()
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return nil, "", outputFailedError()
+	if err := checkOutputTarget(output, force); err != nil {
+		return nil, "", err
 	}
 	directory := filepath.Dir(output)
 	file, err := os.CreateTemp(directory, ".coned-bill-*")
@@ -222,6 +266,20 @@ func newOutputFile(output string, force bool) (*os.File, string, error) {
 		return nil, "", outputFailedError()
 	}
 	return file, file.Name(), nil
+}
+
+// checkOutputTarget applies the preflight shared by the replacing and
+// exclusive writers. Without force, every existing entry is a conflict.
+func checkOutputTarget(output string, force bool) error {
+	info, err := os.Lstat(output)
+	if err == nil {
+		if info.IsDir() || !info.Mode().IsRegular() || !force {
+			return outputConflictError()
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return outputFailedError()
+	}
+	return nil
 }
 
 func safeBillError(err error) error {

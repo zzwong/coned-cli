@@ -283,6 +283,51 @@ func TestBillsDownloadRenameFailureCleansTempFile(t *testing.T) {
 	}
 }
 
+func TestBillsDownloadExclusiveRaceKeepsExistingFile(t *testing.T) {
+	directory := t.TempDir()
+	output := filepath.Join(directory, "bill.pdf")
+	const existing = "other-writer-synthetic"
+	service := &fakeBills{onDownload: func() {
+		if err := os.WriteFile(output, []byte(existing), 0o600); err != nil {
+			t.Errorf("create raced destination: %v", err)
+		}
+	}}
+	code, stdout, stderr := executeEnvelopeForTest(t, billsDependencies(t, service), "", "--json-envelope", "bills", "download", publicBillID("2026-02-15"), "--output", output)
+	got := decodeEnvelopeForTest(t, stdout)
+	if code != 1 || got["error"].(map[string]any)["code"] != "output_conflict" || stderr != "" {
+		t.Fatalf("race code=%d envelope=%#v stderr=%q", code, got, stderr)
+	}
+	body, err := os.ReadFile(output)
+	if err != nil || string(body) != existing {
+		t.Fatalf("raced output changed: %q err=%v", body, err)
+	}
+	matches, _ := filepath.Glob(filepath.Join(directory, ".atomicfile-*"))
+	if len(matches) != 0 {
+		t.Fatalf("staging files remain: %v", matches)
+	}
+}
+
+func TestBillsDownloadCallbackErrorKeepsSafeClassification(t *testing.T) {
+	for _, want := range []error{coned.ErrBillNotFound, coned.ErrSessionExpired} {
+		t.Run(want.Error(), func(t *testing.T) {
+			directory := t.TempDir()
+			output := filepath.Join(directory, "bill.pdf")
+			service := &fakeBills{downloadErr: fmt.Errorf("service detail: %w", want)}
+			_, err := runWithDependencies(t, billsDependencies(t, service), "", "bills download "+publicBillID("2026-02-15")+" --output "+output)
+			if !errors.Is(err, want) || strings.Contains(err.Error(), "service detail") {
+				t.Fatalf("download error = %v, want %v", err, want)
+			}
+			if _, statErr := os.Stat(output); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("output remains: %v", statErr)
+			}
+			matches, _ := filepath.Glob(filepath.Join(directory, ".atomicfile-*"))
+			if len(matches) != 0 {
+				t.Fatalf("staging files remain: %v", matches)
+			}
+		})
+	}
+}
+
 func TestBillsListRejectsPersistedExpiredSession(t *testing.T) {
 	clock := time.Date(2026, 7, 12, 0, 0, 0, 0, time.UTC)
 	store := securestore.NewMemoryStore()

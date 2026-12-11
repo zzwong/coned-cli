@@ -140,6 +140,43 @@ func TestGreenButtonUppercaseFormatsRemainCompatibleInBothModes(t *testing.T) {
 	}
 }
 
+func TestGreenButtonDownloadConflictAndForce(t *testing.T) {
+	_, deps := greenButtonDeps(t)
+	destinations := t.TempDir()
+	destination := filepath.Join(destinations, "usage.zip")
+	const existing = "existing-synthetic-zip"
+	if err := os.WriteFile(destination, []byte(existing), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	code, stdout, stderr := executeEnvelopeForTest(t, deps, "", "--json-envelope", "green-button", "download", "--format", "csv", "--output", destination)
+	got := decodeEnvelopeForTest(t, stdout)
+	if code != 1 || got["error"].(map[string]any)["code"] != "output_conflict" || stderr != "" {
+		t.Fatalf("conflict code=%d envelope=%#v stderr=%q", code, got, stderr)
+	}
+	body, err := os.ReadFile(destination)
+	if err != nil || string(body) != existing {
+		t.Fatalf("existing output changed: %q err=%v", body, err)
+	}
+
+	output, err := runWithDependencies(t, deps, "", "green-button download --format csv --output "+destination+" --force")
+	if err != nil || strings.TrimSpace(output) != destination {
+		t.Fatalf("force download = %q, %v", output, err)
+	}
+	info, err := os.Stat(destination)
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("force stat = %v, %v", info, err)
+	}
+	body, err = os.ReadFile(destination)
+	if err != nil || string(body) == existing {
+		t.Fatalf("force did not replace output: %q err=%v", body, err)
+	}
+	matches, _ := filepath.Glob(filepath.Join(destinations, ".atomicfile-*"))
+	if len(matches) != 0 {
+		t.Fatalf("staging files remain: %v", matches)
+	}
+}
+
 func TestGreenButtonInspectFailureDiscardsPartialMetadata(t *testing.T) {
 	fake, deps := greenButtonDeps(t)
 	// The fake deliberately returns plausible partial data together with an error.

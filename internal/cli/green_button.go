@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"github.com/zzwong/coned-cli/internal/atomicfile"
 	"github.com/zzwong/coned-cli/internal/auth"
 	"github.com/zzwong/coned-cli/internal/coned"
 )
@@ -124,33 +125,40 @@ func greenExport(cmd *cobra.Command, o *Options, d Dependencies, format, from, t
 		if output == "" {
 			output = "green-button-usage.zip"
 		}
-		f, tmp, e := newOutputFile(output, force)
-		if e != nil {
+		if force {
+			return replaceGreenExport(cmd, o, d, spool, output, format)
+		}
+		// The preflight rejects every existing target before the spool is
+		// copied; the link inside WriteFileExclusive decides later races.
+		if e := checkOutputTarget(output, false); e != nil {
 			return e
 		}
-		keep := false
-		defer func() {
-			if !keep {
-				_ = f.Close()
-				_ = os.Remove(tmp)
-			}
-		}()
 		in, e := os.Open(spool)
 		if e != nil {
 			return outputFailedError()
 		}
+		defer func() { _ = in.Close() }()
 		hasher := sha256.New()
-		count, e := io.Copy(io.MultiWriter(f, hasher), in)
-		closeErr := in.Close()
-		syncErr := f.Sync()
-		fileCloseErr := f.Close()
-		if e != nil || closeErr != nil || syncErr != nil || fileCloseErr != nil {
+		var count int64
+		var writeErr error
+		e = atomicfile.WriteFileExclusive(output, func(w io.Writer) error {
+			var copyErr error
+			count, copyErr = io.Copy(io.MultiWriter(w, hasher), in)
+			if copyErr == nil {
+				copyErr = in.Close()
+			}
+			writeErr = copyErr
+			return copyErr
+		}, 0o600)
+		if e != nil {
+			if writeErr != nil {
+				return outputFailedError()
+			}
+			if errors.Is(e, os.ErrExist) {
+				return outputConflictError()
+			}
 			return outputFailedError()
 		}
-		if publishErr := publishOutput(tmp, output, force); publishErr != nil {
-			return publishErr
-		}
-		keep = true
 		if o.Envelope {
 			setEnvelopeData(d, envelopeFile{Path: output, Bytes: count, SHA256: hex.EncodeToString(hasher.Sum(nil)), Format: format})
 			return nil
@@ -175,6 +183,44 @@ func greenExport(cmd *cobra.Command, o *Options, d Dependencies, format, from, t
 		setEnvelopeData(d, map[string]any{"format": format, "content": content.String()})
 	}
 	return nil
+}
+
+// replaceGreenExport keeps the streaming temporary-file path for --force
+// because WriteFileExclusive cannot replace an existing file.
+func replaceGreenExport(cmd *cobra.Command, o *Options, d Dependencies, spool, output, format string) error {
+	f, tmp, e := newOutputFile(output, true)
+	if e != nil {
+		return e
+	}
+	keep := false
+	defer func() {
+		if !keep {
+			_ = f.Close()
+			_ = os.Remove(tmp)
+		}
+	}()
+	in, e := os.Open(spool)
+	if e != nil {
+		return outputFailedError()
+	}
+	hasher := sha256.New()
+	count, e := io.Copy(io.MultiWriter(f, hasher), in)
+	closeErr := in.Close()
+	syncErr := f.Sync()
+	fileCloseErr := f.Close()
+	if e != nil || closeErr != nil || syncErr != nil || fileCloseErr != nil {
+		return outputFailedError()
+	}
+	if publishErr := publishOutput(tmp, output, true); publishErr != nil {
+		return publishErr
+	}
+	keep = true
+	if o.Envelope {
+		setEnvelopeData(d, envelopeFile{Path: output, Bytes: count, SHA256: hex.EncodeToString(hasher.Sum(nil)), Format: format})
+		return nil
+	}
+	_, e = fmt.Fprintln(cmd.OutOrStdout(), output)
+	return e
 }
 func greenDate(s string) bool {
 	if s == "" {
